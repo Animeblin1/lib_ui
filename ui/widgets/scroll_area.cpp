@@ -626,6 +626,9 @@ bool ScrollArea::viewportEvent(QEvent *e) {
 		return true;
 	} else if (e->type() == QEvent::Wheel) {
 		const auto ev = static_cast<QWheelEvent*>(e);
+		if (_smoothActive && (ev->phase() != Qt::NoScrollPhase || !AyuUiSettings::isSmoothScroll())) {
+			cancelSmoothWheel();
+		}
 		if (_customWheelProcess && _customWheelProcess(ev)) {
 			return true;
 		}
@@ -653,7 +656,7 @@ bool ScrollArea::viewportEvent(QEvent *e) {
 			}
 		}
 		// Ayu: glide the classic mouse wheel smoothly in every list.
-		if (AyuUiSettings::isSmoothScroll()
+		if (!_disabled && AyuUiSettings::isSmoothScroll()
 			&& ev->phase() == Qt::NoScrollPhase) {
 			const auto pixels = ScrollDelta(ev);
 			const auto d = -double(pixels.y());
@@ -681,6 +684,11 @@ bool ScrollArea::viewportEvent(QEvent *e) {
 	return QScrollArea::viewportEvent(e);
 }
 
+void ScrollArea::cancelSmoothWheel() {
+	_smoothActive = false;
+	_smoothWheelTimer.cancel();
+}
+
 void ScrollArea::startSmoothWheel(double delta) {
 	// Ayu: exponential follower. All wheel deltas are accumulated into the
 	// target (nothing is ever dropped) and the position chases it with a
@@ -699,8 +707,8 @@ void ScrollArea::startSmoothWheel(double delta) {
 }
 
 void ScrollArea::smoothWheelTick() {
-	if (!_smoothActive) {
-		_smoothWheelTimer.cancel();
+	if (!_smoothActive || _disabled || !AyuUiSettings::isSmoothScroll()) {
+		cancelSmoothWheel();
 		return;
 	}
 	const auto now = crl::now();
@@ -711,22 +719,20 @@ void ScrollArea::smoothWheelTick() {
 	_smoothCurrent += (_smoothTarget - _smoothCurrent)
 		* (1. - std::exp(-dt / tau));
 	if (std::abs(_smoothTarget - _smoothCurrent) < 0.75) {
+		cancelSmoothWheel();
 		verticalScrollBar()->setValue(int(std::lround(_smoothTarget)));
-		_smoothCurrent = _smoothTarget;
-		_smoothTarget = 0;
-		_smoothActive = false;
-		_smoothWheelTimer.cancel();
 		return;
 	}
+	const auto weak = base::make_weak(this);
 	verticalScrollBar()->setValue(int(std::lround(_smoothCurrent)));
+	if (!weak || !_smoothActive) {
+		return;
+	}
 	if (verticalScrollBar()->value() != int(std::lround(_smoothCurrent))) {
 		// If the range clamps us, settle at the real edge early.
 		if (_smoothCurrent >= verticalScrollBar()->maximum()
 			|| _smoothCurrent <= verticalScrollBar()->minimum()) {
-			_smoothCurrent = verticalScrollBar()->value();
-			_smoothTarget = _smoothCurrent;
-			_smoothActive = false;
-			_smoothWheelTimer.cancel();
+			cancelSmoothWheel();
 		}
 	}
 }
@@ -759,6 +765,7 @@ void ScrollArea::touchEvent(QTouchEvent *e) {
 	switch (e->type()) {
 	case QEvent::TouchBegin: {
 		if (_touchPress || e->touchPoints().isEmpty()) return;
+		cancelSmoothWheel();
 		_touchPress = true;
 		if (_touchScrollState == TouchScrollState::Auto) {
 			_touchScrollState = TouchScrollState::Acceleration;
@@ -857,6 +864,9 @@ void ScrollArea::touchScrollUpdated(const QPoint &screenPos) {
 }
 
 void ScrollArea::disableScroll(bool dis) {
+	if (dis) {
+		cancelSmoothWheel();
+	}
 	_disabled = dis;
 	if (_disabled && _st.hiding) {
 		_horizontalBar->hideTimeout(0);
@@ -921,6 +931,12 @@ void ScrollArea::keyPressEvent(QKeyEvent *e) {
 	} else if(e->key() == Qt::Key_Escape || e->key() == Qt::Key_Back) {
 		((QObject*)widget())->event(e);
 	} else {
+		const auto key = e->key();
+		if (key == Qt::Key_Up || key == Qt::Key_Down
+			|| key == Qt::Key_PageUp || key == Qt::Key_PageDown
+			|| key == Qt::Key_Home || key == Qt::Key_End) {
+			cancelSmoothWheel();
+		}
 		QScrollArea::keyPressEvent(e);
 	}
 }
@@ -1042,6 +1058,9 @@ bool ScrollArea::focusNextPrevChild(bool next) {
 }
 
 void ScrollArea::setMovingByScrollBar(bool movingByScrollBar) {
+	if (movingByScrollBar) {
+		cancelSmoothWheel();
+	}
 	_movingByScrollBar = movingByScrollBar;
 }
 

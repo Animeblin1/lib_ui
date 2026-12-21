@@ -6,6 +6,8 @@
 // Copyright @Radolyn, 2026
 #pragma once
 
+#include <rpl/producer.h>
+
 namespace AyuUiSettings {
 
 inline constexpr int kMaxAvatarCorners = 23;
@@ -26,6 +28,7 @@ int getAvatarCorners();
 
 void setSmoothCaret(bool val);
 bool isSmoothCaret();
+[[nodiscard]] rpl::producer<> smoothCaretChanges();
 
 void setSmoothScroll(bool val);
 bool isSmoothScroll();

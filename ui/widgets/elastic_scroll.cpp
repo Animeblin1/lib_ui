@@ -380,13 +380,18 @@ ElasticScroll::ElasticScroll(
 , _st(st)
 , _bar(std::make_unique<ElasticScrollBar>(this, _st, orientation))
 , _touchTimer([=] { _touchRightButton = true; })
+, _smoothWheelTimer([=] { smoothWheelTick(); })
 , _touchScrollTimer([=] { touchScrollTimer(); })
-	, _smoothWheelTimer([=] { smoothWheelTick(); })
 , _vertical(orientation == Qt::Vertical)
 , _position(Position{ 0, 0 })
 , _movement(Movement::None) {
 	setAttribute(Qt::WA_AcceptTouchEvents);
 
+	_bar->events() | rpl::on_next([=](not_null<QEvent*> event) {
+		if (event->type() == QEvent::MouseButtonPress) {
+			cancelSmoothWheel();
+		}
+	}, _bar->lifetime());
 	_bar->visibleFromDragged(
 	) | rpl::on_next([=](int from) {
 		tryScrollTo(from, false);
@@ -512,10 +517,12 @@ bool ElasticScroll::overscrollCollapsing() const {
 	return (stretch != 0) && base::OppositeSigns(stretch, _overscroll);
 }
 
-void ElasticScroll::startSmoothWheel(double delta) {
-	if (!delta) {
-		return;
-	}
+void ElasticScroll::cancelSmoothWheel() {
+	_smoothActive = false;
+	_smoothWheelTimer.cancel();
+}
+
+void ElasticScroll::startSmoothWheel(double target) {
 	// Ayu: exponential follower. All wheel deltas are accumulated into the
 	// target (nothing is ever dropped) and the position chases it with a
 	// constant time constant, so sustained scrolling speed always matches
@@ -524,18 +531,16 @@ void ElasticScroll::startSmoothWheel(double delta) {
 	if (!_smoothActive) {
 		_smoothLast = crl::now();
 		_smoothCurrent = _state.visibleFrom;
-		_smoothTarget = _smoothCurrent;
 		_smoothActive = true;
 		_smoothWheelTimer.callEach(16);
 	}
-	_smoothTarget += delta
-		* (AyuUiSettings::getWheelScrollStep() / 100.);
+	_smoothTarget = target;
 	_smoothStall = 0;
 }
 
 void ElasticScroll::smoothWheelTick() {
-	if (!_smoothActive) {
-		_smoothWheelTimer.cancel();
+	if (!_smoothActive || _disabled || !AyuUiSettings::isSmoothScroll()) {
+		cancelSmoothWheel();
 		return;
 	}
 	const auto now = crl::now();
@@ -546,21 +551,19 @@ void ElasticScroll::smoothWheelTick() {
 	_smoothCurrent += (_smoothTarget - _smoothCurrent)
 		* (1. - std::exp(-dt / tau));
 	if (std::abs(_smoothTarget - _smoothCurrent) < 0.75) {
+		cancelSmoothWheel();
 		tryScrollTo(int(std::lround(_smoothTarget)));
-		_smoothTarget = _state.visibleFrom;
-		_smoothCurrent = _smoothTarget;
-		_smoothActive = false;
-		_smoothWheelTimer.cancel();
 		return;
 	}
+	const auto weak = base::make_weak(this);
 	tryScrollTo(int(std::lround(_smoothCurrent)));
+	if (!weak || !_smoothActive) {
+		return;
+	}
 	if (_state.visibleFrom != int(std::lround(_smoothCurrent))) {
 		if (++_smoothStall > 3) {
 			// Clamped by the scroll range: settle at the real edge.
-			_smoothCurrent = _state.visibleFrom;
-			_smoothTarget = _smoothCurrent;
-			_smoothActive = false;
-			_smoothWheelTimer.cancel();
+			cancelSmoothWheel();
 		}
 	} else {
 		_smoothStall = 0;
@@ -906,13 +909,16 @@ void ElasticScroll::paintEvent(QPaintEvent *e) {
 bool ElasticScroll::handleWheelEvent(
 		not_null<QWheelEvent*> e,
 		WheelSource source) {
+	const auto phase = e->phase();
+	if (_smoothActive && (phase != Qt::NoScrollPhase || !AyuUiSettings::isSmoothScroll())) {
+		cancelSmoothWheel();
+	}
 	if (_customWheelProcess
 		&& _customWheelProcess(static_cast<QWheelEvent*>(e.get()))) {
 		return true;
 	}
 	const auto touch = (source != WheelSource::Wheel);
 	const auto exact = (source == WheelSource::ExactTouch);
-	const auto phase = e->phase();
 	auto ownAxisLocked = false;
 	if (_wheelDirectionLocked || _crossAxisWheelProcess) {
 		const auto lockDelta = exact
@@ -948,8 +954,11 @@ bool ElasticScroll::handleWheelEvent(
 		}
 	}
 	const auto now = crl::now();
+	const auto weak = base::make_weak(this);
 	const auto guard = gsl::finally([&] {
-		_lastScroll = now;
+		if (weak) {
+			_lastScroll = now;
+		}
 	});
 	auto unmultiplied = exact ? e->pixelDelta() : ScrollDelta(e, touch);
 	if (ownAxisLocked) {
@@ -981,19 +990,24 @@ bool ElasticScroll::handleWheelEvent(
 				delta * (AyuUiSettings::getWheelScrollStep() / 100.)));
 		}
 		if (_overscroll == currentOverscrollDefault()) {
-			const auto weak = base::make_weak(this);
-
-			requestBottomContent(delta);
-			if (!weak) {
-				return true;
-			}
 			if (AyuUiSettings::isSmoothScroll()) {
-				startSmoothWheel(delta);
+				if (delta && !_disabled) {
+					const auto target = (_smoothActive ? _smoothTarget : _state.visibleFrom)
+						+ delta * (AyuUiSettings::getWheelScrollStep() / 100.);
+					requestBottomContent(int(std::lround(target)) - _state.visibleFrom);
+					if (weak && !_disabled) {
+						startSmoothWheel(target);
+					}
+				}
 			} else {
-				tryScrollTo(_state.visibleFrom + delta);
+				requestBottomContent(delta);
+				if (weak) {
+					tryScrollTo(_state.visibleFrom + delta);
+				}
 			}
-
-			_movement = Movement::None;
+			if (weak) {
+				_movement = Movement::None;
+			}
 		} else if (!_overscrollReturnAnimation.animating()) {
 			overscrollReturn();
 		}
@@ -1071,8 +1085,10 @@ bool ElasticScroll::handleWheelEvent(
 		const auto normalTo = willScrollTo(_state.visibleFrom + delta);
 		delta -= normalTo - _state.visibleFrom;
 		applyScrollTo(normalTo);
+		if (!weak) {
+			return true;
+		}
 		if (delta > 0) {
-			const auto weak = base::make_weak(this);
 			const auto added = requestBottomContent(delta);
 			if (!weak) {
 				return true;
@@ -1416,6 +1432,9 @@ void ElasticScroll::touchScrollFinish(bool cancelled) {
 }
 
 void ElasticScroll::disableScroll(bool dis) {
+	if (dis) {
+		cancelSmoothWheel();
+	}
 	_disabled = dis;
 	if (_disabled && _st.hiding) {
 		_bar->toggle(false);
@@ -1675,6 +1694,7 @@ void ElasticScroll::keyPressEvent(QKeyEvent *e) {
 		|| key == Qt::Key_Down
 		|| key == Qt::Key_PageUp
 		|| key == Qt::Key_PageDown) {
+		cancelSmoothWheel();
 		const auto up = (key == Qt::Key_Up) || (key == Qt::Key_PageUp);
 		const auto step = (key == Qt::Key_Up || key == Qt::Key_Down)
 			? style::ConvertScale(20)
@@ -1688,6 +1708,7 @@ void ElasticScroll::keyPressEvent(QKeyEvent *e) {
 		}
 		tryScrollTo(_state.visibleFrom + (up ? -step : step));
 	} else if (key == Qt::Key_Home || key == Qt::Key_End) {
+		cancelSmoothWheel();
 		tryScrollTo((key == Qt::Key_Home) ? 0 : scrollTopMax());
 	} else {
 		// Let keys we don't handle (e.g. typed characters) propagate to

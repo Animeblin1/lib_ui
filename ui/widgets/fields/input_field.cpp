@@ -46,6 +46,7 @@
 #include <QtGui/QRawFont>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QCommonStyle>
+#include <QtWidgets/QMenu>
 #include <QtWidgets/QScrollBar>
 #include <QtWidgets/QTextEdit>
 
@@ -1692,18 +1693,28 @@ private:
 class InputField::Inner final : public QTextEdit {
 public:
 	Inner(not_null<InputField*> parent) : QTextEdit(parent) {
-		setCursorWidth(0); // the native caret is ours now
+		setCursorWidth(AyuUiSettings::isSmoothCaret() ? 0 : 1);
 		_caret = new CaretOverlay(viewport());
 		_caret->hide();
 		_caretTimer.setInterval(16);
 		connect(&_caretTimer, &QTimer::timeout, this, [this] { caretTick(); });
-		_caretTimer.start();
+		AyuUiSettings::smoothCaretChanges(
+		) | rpl::on_next([this] {
+			caretTick();
+		}, _caretLifetime);
+		connect(this, &QTextEdit::selectionChanged, this, [this] { caretTick(); });
 		connect(this, &QTextEdit::cursorPositionChanged, this, [this] { caretMoved(); });
 		connect(this, &QTextEdit::textChanged, this, [this] { caretMoved(); });
 	}
 
+	void stopCaret() {
+		_caretTimer.stop();
+		_started = false;
+		_caret->hide();
+	}
+
 	void caretMoved() {
-		if (!AyuUiSettings::isSmoothCaret()) {
+		if (!_caretTimer.isActive()) {
 			return;
 		}
 		_lastMove = QDateTime::currentMSecsSinceEpoch();
@@ -1712,29 +1723,20 @@ public:
 
 	void caretTick() {
 		const auto feature = AyuUiSettings::isSmoothCaret();
-		if (!feature) {
-			if (cursorWidth() == 0) {
-				setCursorWidth(1);
-			}
-			if (_caret->isVisible()) {
-				_caret->hide();
-			}
-			_started = false;
+		const auto nativeWidth = feature ? 0 : 1;
+		if (cursorWidth() != nativeWidth) {
+			setCursorWidth(nativeWidth);
+		}
+		if (!feature
+				|| !isVisible()
+				|| !hasFocus()
+				|| textCursor().hasSelection()) {
+			stopCaret();
 			return;
 		}
-		if (cursorWidth() != 0) {
-			setCursorWidth(0);
-		}
-		const auto active = hasFocus() && !textCursor().hasSelection();
-		if (!active) {
-			if (_caret->isVisible()) {
-				_caret->hide();
-			}
-			_started = false;
-			return;
-		}
-		if (!_caret->isVisible()) {
-			_caret->show();
+		if (!_caretTimer.isActive()) {
+			_caretTimer.start();
+			caretMoved();
 		}
 		const auto r = cursorRect();
 		const auto now = QDateTime::currentMSecsSinceEpoch();
@@ -1742,7 +1744,7 @@ public:
 			if (now - _lastMove < 450) {
 				_caret->setBlink(true);
 			} else {
-				const auto half = AyuUiSettings::getBlinkMs();
+				const auto half = std::max<qint64>(1, AyuUiSettings::getBlinkMs());
 				_caret->setBlink(((now - _lastMove) % (half * 2)) < half);
 			}
 		} else {
@@ -1790,6 +1792,9 @@ public:
 			r.y() + 1,
 			2,
 			int(r.height() * 1.15) - 2));
+		if (_caret->isHidden()) {
+			_caret->show();
+		}
 	}
 
 
@@ -1797,10 +1802,20 @@ protected:
 	bool viewportEvent(QEvent *e) override {
 		return outer()->viewportEventInner(e);
 	}
+	void showEvent(QShowEvent *e) override {
+		QTextEdit::showEvent(e);
+		caretTick();
+	}
+	void hideEvent(QHideEvent *e) override {
+		stopCaret();
+		QTextEdit::hideEvent(e);
+	}
 	void focusInEvent(QFocusEvent *e) override {
+		caretTick();
 		return outer()->focusInEventInner(e);
 	}
 	void focusOutEvent(QFocusEvent *e) override {
+		stopCaret();
 		return outer()->focusOutEventInner(e);
 	}
 	void keyPressEvent(QKeyEvent *e) override {
@@ -1844,6 +1859,7 @@ protected:
 	private:
 	CaretOverlay *_caret = nullptr;
 	QTimer _caretTimer;
+	rpl::lifetime _caretLifetime;
 	double _caretX = -1;
 	qint64 _lastMove = 0;
 	double _animFrom = 0;
@@ -3766,7 +3782,10 @@ void InputField::performUndoRedo(bool redo) {
 	checkContentHeight();
 }
 
-void InputField::processFormatting(int insertPosition, int insertEnd) {
+void InputField::processFormatting(
+		int insertPosition,
+		int insertEnd,
+		bool exact) {
 	// First tag handling (the one we inserted text to).
 	bool startTagFound = false;
 	bool breakTagOnNotLetter = false;
@@ -3786,6 +3805,7 @@ void InputField::processFormatting(int insertPosition, int insertEnd) {
 		_insertedTagsReplace,
 		_instantViewEditorTagsEnabled,
 		insertedTagsProcessor);
+	const auto decodePairs = exact && (breakTagOnNotLetterTill == insertEnd);
 	using ActionType = FormattingAction::Type;
 	while (true) {
 		FormattingAction action;
@@ -3949,13 +3969,18 @@ void InputField::processFormatting(int insertPosition, int insertEnd) {
 							action.intervalStart = fragmentPosition + (ch - textStart);
 							action.intervalEnd = action.intervalStart + emojiLength;
 						}
-						if (emojiLength > 1) {
-							_emojiSurrogateAmount += emojiLength - 1;
-						}
 						break;
 					}
 
-					if (breakTagOnNotLetter && !ch->isLetterOrNumber()) {
+					const auto surrogatePair = (ch + 1 < textEnd)
+						&& ch->isHighSurrogate()
+						&& (ch + 1)->isLowSurrogate();
+					const auto insertedPair = surrogatePair
+						&& (fragmentPosition + (ch - textStart) + 1 < insertEnd);
+					if (breakTagOnNotLetter
+						&& !QChar::isLetterOrNumber((decodePairs && insertedPair)
+							? QChar::surrogateToUcs4(*ch, *(ch + 1))
+							: ch->unicode())) {
 						// Remove tag name till the end if no current action is prepared.
 						if (action.type != ActionType::Invalid) {
 							break;
@@ -3968,7 +3993,7 @@ void InputField::processFormatting(int insertPosition, int insertEnd) {
 							break;
 						}
 					}
-					if (ch + 1 < textEnd && ch->isHighSurrogate() && (ch + 1)->isLowSurrogate()) {
+					if (surrogatePair) {
 						++ch;
 					}
 				}
@@ -4164,6 +4189,8 @@ void InputField::documentContentsChanged(
 	if (_correcting) {
 		return;
 	}
+	const auto rawPosition = position;
+	const auto rawInserted = charsRemoved ? 0 : charsAdded;
 	// In case of input method events Qt emits
 	// document content change signals for a whole
 	// text block where the even took place.
@@ -4202,18 +4229,26 @@ void InputField::documentContentsChanged(
 		? _realCharsAdded
 		: charsAdded;
 
+	auto publish = true;
 	if (!_performingUndoRedo) {
+		const auto uncorrected = document->toRawText();
 		_correcting = true;
 		QTextCursor(document).joinPreviousEditBlock();
 
+		const auto countBefore = document->characterCount();
 		chopByMaxLength(insertPosition, insertLength);
+		const auto chopped = countBefore - document->characterCount();
 		const auto inserted = (_maxLength > 0)
 			? (std::max(
 				std::min(insertPosition + insertLength, _maxLength),
 				insertPosition) - insertPosition)
 			: insertLength;
+		const auto exact = (rawInserted > 0) && (insertLength == rawInserted)
+			&& (insertPosition == rawPosition)
+			&& (rawInserted <= countBefore - 1 - rawPosition)
+			&& (inserted == std::max(rawInserted - chopped, 0));
 		const auto pageSize = document->pageSize();
-		processFormatting(insertPosition, insertPosition + inserted);
+		processFormatting(insertPosition, insertPosition + inserted, exact);
 		if (document->pageSize() != pageSize) {
 			document->setPageSize(pageSize);
 		}
@@ -4223,6 +4258,12 @@ void InputField::documentContentsChanged(
 		updateRootFrameFormat();
 		_correcting = false;
 		QTextCursor(document).endEditBlock();
+		publish = ContentsChange::Compose(
+			uncorrected,
+			document->toRawText(),
+			position,
+			charsRemoved,
+			charsAdded);
 	}
 
 	if (_formattingCursorUpdate) {
@@ -4231,9 +4272,9 @@ void InputField::documentContentsChanged(
 	}
 
 	handleContentsChanged();
-	const auto added = charsAdded - _emojiSurrogateAmount;
-	_documentContentsChanges.fire({ position, charsRemoved, added });
-	_emojiSurrogateAmount = 0;
+	if (publish) {
+		_documentContentsChanges.fire({ position, charsRemoved, charsAdded });
+	}
 }
 
 void InputField::updateRootFrameFormat() {
@@ -5125,6 +5166,9 @@ void InputField::inputMethodEventInner(QInputMethodEvent *e) {
 		_lastPreEditText = preedit;
 		startPlaceholderAnimation();
 	}
+	if (InputMethodCommit::Paste(this, e)) {
+		return;
+	}
 	if (!e->commitString().isEmpty()) {
 		if (Emoji::Find(e->commitString(), nullptr)) {
 			// Finalize the active IME composition in the underlying QTextEdit.
@@ -5143,13 +5187,17 @@ void InputField::inputMethodEventInner(QInputMethodEvent *e) {
 			return;
 		}
 	}
-	_inputMethodCommit = e->commitString();
-
+	const auto text = e->commitString();
 	const auto weak = base::make_weak(this);
-	_inner->QTextEdit::inputMethodEvent(e);
-
-	if (weak && _inputMethodCommit.has_value()) {
-		const auto text = *base::take(_inputMethodCommit);
+	const auto forward = [&](not_null<QInputMethodEvent*> event) {
+		_inputMethodCommit = event->commitString();
+		_inner->QTextEdit::inputMethodEvent(event);
+		return weak && base::take(_inputMethodCommit).has_value();
+	};
+	_inputMethodCommit = std::nullopt;
+	if (InputMethodCommit::Perform(_inner.get(), e, forward)
+		? bool(weak)
+		: forward(e)) {
 		if (!processMarkdownReplaces(text)) {
 			processInstantReplaces(text);
 		}

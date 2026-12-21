@@ -279,7 +279,8 @@ private:
 	bool handleWheelEvent(
 		not_null<QWheelEvent*> e,
 		WheelSource source = WheelSource::Wheel);
-	void startSmoothWheel(double delta);
+	void cancelSmoothWheel();
+	void startSmoothWheel(double target);
 	void smoothWheelTick();
 	bool requestBottomContent(int delta);
 	void handleTouchEvent(QTouchEvent *e);

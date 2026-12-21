@@ -6,6 +6,7 @@
 // Copyright @Radolyn, 2026
 #include "ayu_ui_settings.h"
 
+#include <rpl/event_stream.h>
 #include <utility>
 
 namespace AyuUiSettings {
@@ -58,8 +59,20 @@ int getAvatarCorners() {
 bool smoothCaret = true;
 bool smoothScroll = true;
 
+static rpl::event_stream<> &smoothCaretEvents() {
+	static rpl::event_stream<> events;
+	return events;
+}
+
 void setSmoothCaret(bool val) {
-	smoothCaret = val;
+	if (smoothCaret != val) {
+		smoothCaret = val;
+		smoothCaretEvents().fire({});
+	}
+}
+
+rpl::producer<> smoothCaretChanges() {
+	return smoothCaretEvents().events();
 }
 
 bool isSmoothCaret() {

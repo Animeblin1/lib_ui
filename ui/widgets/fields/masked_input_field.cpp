@@ -107,35 +107,31 @@ private:
 	bool _blink = true;
 };
 
+void MaskedInputField::stopAyuCaret() {
+	_ayuTimer.stop();
+	_ayuStarted = false;
+	_ayu->hide();
+}
+
 void MaskedInputField::ayuCaretMoved() {
-	if (!AyuUiSettings::isSmoothCaret()) {
+	if (!_ayuTimer.isActive()) {
 		return;
 	}
 	_ayuLastMove = QDateTime::currentMSecsSinceEpoch();
-	if (_ayu) {
-		_ayu->setBlink(true);
-	}
+	_ayu->setBlink(true);
 }
 
 void MaskedInputField::ayuCaretTick() {
-	const auto feature = AyuUiSettings::isSmoothCaret();
-	if (!feature) {
-		if (_ayu && _ayu->isVisible()) {
-			_ayu->hide();
-		}
-		_ayuStarted = false;
+	if (!AyuUiSettings::isSmoothCaret()
+			|| !isVisible()
+			|| !hasFocus()
+			|| hasSelectedText()) {
+		stopAyuCaret();
 		return;
 	}
-	const auto active = hasFocus() && !hasSelectedText();
-	if (!active) {
-		if (_ayu && _ayu->isVisible()) {
-			_ayu->hide();
-		}
-		_ayuStarted = false;
-		return;
-	}
-	if (!_ayu->isVisible()) {
-		_ayu->show();
+	if (!_ayuTimer.isActive()) {
+		_ayuTimer.start();
+		ayuCaretMoved();
 	}
 	const auto r = cursorRect();
 	const auto now = QDateTime::currentMSecsSinceEpoch();
@@ -143,7 +139,7 @@ void MaskedInputField::ayuCaretTick() {
 		if (now - _ayuLastMove < 450) {
 			_ayu->setBlink(true);
 		} else {
-			const auto half = AyuUiSettings::getBlinkMs();
+			const auto half = std::max<qint64>(1, AyuUiSettings::getBlinkMs());
 			_ayu->setBlink(((now - _ayuLastMove) % (half * 2)) < half);
 		}
 	} else {
@@ -191,7 +187,11 @@ void MaskedInputField::ayuCaretTick() {
 		r.y() + (r.height() - int(r.height() * 1.15)) / 2,
 		2,
 		int(r.height() * 1.15)));
+	if (_ayu->isHidden()) {
+		_ayu->show();
+	}
 }
+
 MaskedInputField::MaskedInputField(
 	QWidget *parent,
 	const style::InputField &st,
@@ -221,10 +221,14 @@ MaskedInputField::MaskedInputField(
 	setStyle(InputStyle::instance());
 	_ayu = new AyuCaretOverlay(this);
 	_ayu->hide();
-	_ayuTimer = new QTimer(this);
-	_ayuTimer->setInterval(16);
-	connect(_ayuTimer, &QTimer::timeout, this, [this] { ayuCaretTick(); });
-	_ayuTimer->start();
+	_ayuTimer.setInterval(16);
+	connect(&_ayuTimer, &QTimer::timeout, this, [this] { ayuCaretTick(); });
+	AyuUiSettings::smoothCaretChanges(
+	) | rpl::on_next([this] {
+		update(); // The style reads the native cursor width at paint time.
+		ayuCaretTick();
+	}, lifetime());
+	connect(this, &QLineEdit::selectionChanged, this, [this] { ayuCaretTick(); });
 	connect(this, &QLineEdit::cursorPositionChanged, this, [this] { ayuCaretMoved(); });
 	connect(this, &QLineEdit::textChanged, this, [this] { ayuCaretMoved(); });
 
@@ -399,7 +403,18 @@ void MaskedInputField::startBorderAnimation() {
 	}
 }
 
+void MaskedInputField::showEvent(QShowEvent *e) {
+	Parent::showEvent(e);
+	ayuCaretTick();
+}
+
+void MaskedInputField::hideEvent(QHideEvent *e) {
+	stopAyuCaret();
+	Parent::hideEvent(e);
+}
+
 void MaskedInputField::focusInEvent(QFocusEvent *e) {
+	ayuCaretTick();
 	_borderAnimationStart = (e->reason() == Qt::MouseFocusReason) ? mapFromGlobal(QCursor::pos()).x() : (width() / 2);
 	setFocused(true);
 	QLineEdit::focusInEvent(e);
@@ -407,6 +422,7 @@ void MaskedInputField::focusInEvent(QFocusEvent *e) {
 }
 
 void MaskedInputField::focusOutEvent(QFocusEvent *e) {
+	stopAyuCaret();
 	setFocused(false);
 	QLineEdit::focusOutEvent(e);
 	blurred();

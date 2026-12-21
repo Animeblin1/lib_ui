@@ -83,6 +83,8 @@ protected:
 	void startPlaceholderAnimation();
 
 	void paintEvent(QPaintEvent *e) override;
+	void showEvent(QShowEvent *e) override;
+	void hideEvent(QHideEvent *e) override;
 	void focusInEvent(QFocusEvent *e) override;
 	void focusOutEvent(QFocusEvent *e) override;
 	void keyPressEvent(QKeyEvent *e) override;
@@ -131,7 +133,7 @@ private:
 	bool _redoAvailable = false;
 
 	AyuCaretOverlay *_ayu = nullptr;
-	QTimer *_ayuTimer = nullptr;
+	QTimer _ayuTimer;
 	double _ayuX = -1;
 	qint64 _ayuLastMove = 0;
 	double _ayuAnimFrom = 0;
@@ -139,6 +141,7 @@ private:
 	qint64 _ayuAnimStart = 0;
 	bool _ayuStarted = false;
 
+	void stopAyuCaret();
 	void ayuCaretMoved();
 	void ayuCaretTick();
 

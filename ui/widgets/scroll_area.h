@@ -234,6 +234,7 @@ private:
 	bool touchScroll(const QPoint &delta);
 	void touchScrollUpdated(const QPoint &screenPos);
 
+	void cancelSmoothWheel();
 	void startSmoothWheel(double delta);
 	void smoothWheelTick();
 
